@@ -859,7 +859,9 @@ Submit multiple signed meter readings in a single request.
 
 List energy certificates with cursor-based pagination.
 
-**Auth:** Not required (public endpoint).
+**Auth:** Bearer JWT required (issue #885). Results are scoped to the authenticated operator's cooperative (`cooperative_id = auth.cooperativeId`), so callers only ever see certificates belonging to their own cooperative. Unauthenticated requests are rejected with `401 Unauthorized`.
+
+> **Note:** The public `/verify` flow does not use this endpoint and remains unauthenticated.
 
 **Query parameters**
 
@@ -905,8 +907,9 @@ GET /api/v1/certificates?limit=10&status=active&date_from=2026-01-01
 
 | Status | Meaning |
 |---|---|
-| `200 OK` | Certificate page |
+| `200 OK` | Certificate page (scoped to the caller's cooperative) |
 | `400 Bad Request` | Invalid query params |
+| `401 Unauthorized` | Missing or invalid Bearer JWT |
 | `500 Internal Server Error` | Database error |
 
 ---
@@ -939,6 +942,72 @@ Authorization: Bearer <jwt>
 > **Warning:** Retirement is irreversible. The certificate token is burned on-chain.
 
 > **Expiry (issue #784):** Certificates may carry an `expires_at` timestamp. Retirement of a certificate whose `expires_at` is in the past is rejected with `400 Bad Request` and the descriptive error shown above. Certificates with `expires_at: null` never expire.
+
+---
+
+### POST /api/certificates/retire/bulk
+
+Retire (burn) multiple certificates in a single request. Also available at `POST /api/v1/certificates/retire/bulk`.
+
+**Auth:** Bearer JWT required. Every certificate in the batch must belong to the caller's cooperative.
+
+**Atomicity guarantee (issue #886)**
+
+Bulk retirement is **all-or-nothing**:
+
+- All database writes for the batch are wrapped in a single database transaction. If any single retirement fails validation or the database write fails, the entire transaction is rolled back — **no partial state is persisted**.
+- On-chain Soroban burn calls are issued **only after the database transaction has committed successfully**. If the transaction rolls back, no burn is attempted.
+- The response body explicitly distinguishes the three outcomes via the `status` field: `"success"` (all certificates retired), `"failed"` (nothing retired, transaction rolled back), or `"partial"` (DB commit succeeded but one or more on-chain burns failed; the affected certificates are reported in `failed`).
+
+**Request body**
+
+| Field | Type | Required | Description |
+|---|---|---|---|
+| `ids` | `string[]` (UUID) | ✅ | Certificate IDs to retire (1–100 entries) |
+
+**Example request**
+
+```http
+POST /api/certificates/retire/bulk
+Authorization: Bearer <jwt>
+Content-Type: application/json
+
+{ "ids": ["cert-uuid-1", "cert-uuid-2"] }
+```
+
+**200 response body — full success**
+
+```json
+{
+  "status": "success",
+  "retired": ["cert-uuid-1", "cert-uuid-2"],
+  "failed": []
+}
+```
+
+**200 response body — partial success (DB committed, some burns failed)**
+
+```json
+{
+  "status": "partial",
+  "retired": ["cert-uuid-1"],
+  "failed": [
+    { "id": "cert-uuid-2", "error": "Soroban burn failed" }
+  ]
+}
+```
+
+**Responses**
+
+| Status | Meaning | Body |
+|---|---|---|
+| `200 OK` | Batch processed — see `status` for `success` / `partial` | `{ status, retired, failed }` |
+| `400 Bad Request` | Validation failed, or a certificate is already retired / expired (transaction rolled back, nothing retired) | `{ status: "failed", retired: [], failed: [...], error: string }` |
+| `401 Unauthorized` | Missing or invalid Bearer JWT | `{ "error": "Unauthorized" }` |
+| `404 Not Found` | One or more certificates not found or not owned by the caller's cooperative (transaction rolled back, nothing retired) | `{ status: "failed", retired: [], failed: [...], error: string }` |
+| `500 Internal Server Error` | Database transaction failed and was rolled back (nothing retired, no burns issued) | `{ status: "failed", retired: [], failed: [...], error: string }` |
+
+> **Warning:** Retirement is irreversible. Once the transaction commits and the Soroban burns succeed, the certificate tokens are burned on-chain.
 
 ---
 

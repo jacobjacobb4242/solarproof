@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { createServiceClient } from '@/lib/supabase'
 import { mintCertificates } from '@/lib/stellar'
 import { mintEvmNft } from '@/lib/bridge'
+import { requireAuth } from '@/lib/auth'
 
 const MAX_PAGE_SIZE = 100
 
@@ -57,6 +58,9 @@ const QuerySchema = z.object({
  *   - When `has_more` is false, `next_cursor` is null.
  */
 export async function GET(req: NextRequest) {
+  const auth = await requireAuth(req)
+  if (!auth.ok) return auth.response
+
   const { searchParams } = req.nextUrl
   const queryParams = Object.fromEntries(searchParams.entries())
   const parsedQuery = QuerySchema.safeParse(queryParams)
@@ -86,6 +90,7 @@ export async function GET(req: NextRequest) {
       'id, kwh, issued_at, expires_at, retired, retired_at, retired_by, mint_tx_hash, readings!inner(meter_id)',
       { count: 'exact' }
     )
+    .eq('cooperative_id', auth.cooperativeId)
     .order('issued_at', { ascending: false })
     .limit(limit + 1) // fetch one extra to detect whether there is a next page
 

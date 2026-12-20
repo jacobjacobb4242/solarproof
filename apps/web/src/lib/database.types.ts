@@ -227,23 +227,26 @@ export interface Database {
       }
       notification_deliveries: {
         Row: {
-          id: string; notification_id: string; channel: 'in_app' | 'email' | 'webhook'
-          status: 'pending' | 'delivered' | 'failed'
-          attempts: number; last_error: string | null
-          next_attempt_at: string | null; delivered_at: string | null
+          id: string; notification_id: string; endpoint_id: string | null
+          event: string; payload: Json
+          status: 'pending' | 'delivered' | 'failed' | 'permanently_failed'
+          attempts: number; max_attempts: number
+          next_attempt_at: string | null; response_status: number | null
           created_at: string; updated_at: string
         }
         Insert: {
-          notification_id: string; channel: 'in_app' | 'email' | 'webhook'
-          status?: 'pending' | 'delivered' | 'failed'
-          attempts?: number; last_error?: string | null
-          next_attempt_at?: string | null; delivered_at?: string | null
+          notification_id: string; endpoint_id?: string | null
+          event: string; payload: Json
+          status?: 'pending' | 'delivered' | 'failed' | 'permanently_failed'
+          attempts?: number; max_attempts?: number
+          next_attempt_at?: string | null; response_status?: number | null
         }
         Update: Partial<{
-          notification_id: string; channel: 'in_app' | 'email' | 'webhook'
-          status: 'pending' | 'delivered' | 'failed'
-          attempts: number; last_error: string | null
-          next_attempt_at: string | null; delivered_at: string | null
+          notification_id: string; endpoint_id: string | null
+          event: string; payload: Json
+          status: 'pending' | 'delivered' | 'failed' | 'permanently_failed'
+          attempts: number; max_attempts: number
+          next_attempt_at: string | null; response_status: number | null
         }>
         Relationships: [{ foreignKeyName: 'notification_deliveries_notification_id_fkey'; columns: ['notification_id']; referencedRelation: 'notifications'; referencedColumns: ['id'] }]
       }

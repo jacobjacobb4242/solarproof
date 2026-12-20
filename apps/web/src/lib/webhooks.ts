@@ -128,36 +128,58 @@ export async function validateWebhookUrl(url: string): Promise<void> {
   }
 }
 
-const MAX_ATTEMPTS = 5
+export const DEFAULT_MAX_ATTEMPTS = 5
+export const BACKOFF_BASE_SECONDS = 30
+export const BACKOFF_MAX_SECONDS = 3600
 
-async function deliver(url: string, secret: string, payload: WebhookPayload): Promise<{ status: number; attempts: number }> {
+/**
+ * Exponential back-off delay (in seconds) before the next retry, given the
+ * number of attempts already made: min(30s * 2^(attempts-1), 1h).
+ */
+export function computeBackoffSeconds(attempts: number): number {
+  const exponent = Math.max(0, attempts - 1)
+  return Math.min(BACKOFF_BASE_SECONDS * 2 ** exponent, BACKOFF_MAX_SECONDS)
+}
+
+/**
+ * Compute the timestamp for the next retry attempt after a failure.
+ */
+export function computeNextAttemptAt(attempts: number, now: Date = new Date()): string {
+  return new Date(now.getTime() + computeBackoffSeconds(attempts) * 1000).toISOString()
+}
+
+interface DeliveryResult {
+  ok: boolean
+  status: number | null
+  error?: string
+}
+
+/**
+ * Perform a single delivery attempt. Never throws.
+ */
+async function deliverOnce(url: string, secret: string, payload: WebhookPayload): Promise<DeliveryResult> {
   const body = JSON.stringify(payload)
   const sig = sign(secret, body)
 
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    try {
-      // Re-validate on every attempt to mitigate DNS rebinding attacks.
-      await validateWebhookUrl(url)
-      const res = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'X-SolarProof-Signature': sig },
-        body,
-        signal: AbortSignal.timeout(10_000),
-      })
-      if (res.ok) return { status: res.status, attempts: attempt }
-      if (attempt === MAX_ATTEMPTS) return { status: res.status, attempts: attempt }
-    } catch {
-      if (attempt === MAX_ATTEMPTS) throw new Error(`Webhook delivery failed after ${MAX_ATTEMPTS} attempts`)
-    }
-    // Exponential backoff: 1s, 2s, 4s, 8s between retries
-    await new Promise((r) => setTimeout(r, 2 ** (attempt - 1) * 1000))
+  try {
+    // Re-validate on every attempt to mitigate DNS rebinding attacks.
+    await validateWebhookUrl(url)
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-SolarProof-Signature': sig },
+      body,
+      signal: AbortSignal.timeout(10_000),
+    })
+    return { ok: res.ok, status: res.status }
+  } catch (err) {
+    return { ok: false, status: null, error: err instanceof Error ? err.message : String(err) }
   }
-  return { status: 0, attempts: MAX_ATTEMPTS }
 }
 
 /**
  * Fire a webhook event to all active endpoints subscribed to it.
- * Logs each delivery attempt. Never throws — failures are logged only.
+ * Logs each delivery attempt and persists failed deliveries to
+ * `notification_deliveries` for background retry. Never throws.
  */
 export async function fireWebhook(
   cooperative_id: string,
@@ -179,26 +201,121 @@ export async function fireWebhook(
 
   await Promise.allSettled(
     endpoints.map(async (ep) => {
-      let status = 'failed'
-      let responseStatus: number | null = null
-      let attempts = 0
-      try {
-        const result = await deliver(ep.url, ep.secret, payload)
-        responseStatus = result.status
-        attempts = result.attempts
-        status = responseStatus >= 200 && responseStatus < 300 ? 'delivered' : 'failed'
-      } catch (err) {
-        attempts = MAX_ATTEMPTS
-        console.error(`Webhook delivery blocked or failed for endpoint ${ep.id}:`, err)
+      const result = await deliverOnce(ep.url, ep.secret, payload)
+      const attempts = 1
+      const status = result.ok ? 'delivered' : 'failed'
+
+      if (!result.ok) {
+        console.error(`Webhook delivery failed for endpoint ${ep.id}:`, result.error ?? `HTTP ${result.status}`)
       }
+
       await db.from('webhook_logs').insert({
         endpoint_id: ep.id,
         event,
         payload: payload as unknown as Json,
         status,
         attempts,
-        response_status: responseStatus,
+        response_status: result.status,
       })
+
+      if (!result.ok) {
+        try {
+          await db.from('notification_deliveries').insert({
+            endpoint_id: ep.id,
+            cooperative_id,
+            event,
+            payload: payload as unknown as Json,
+            status: 'failed',
+            attempts,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            response_status: result.status,
+            last_error: result.error ?? (result.status ? `HTTP ${result.status}` : null),
+            next_attempt_at: computeNextAttemptAt(attempts),
+          })
+        } catch (err) {
+          console.error(`Failed to persist failed webhook delivery for endpoint ${ep.id}:`, err)
+        }
+      }
     })
   )
+}
+
+/**
+ * Background retry job: selects failed deliveries that are due and re-attempts
+ * them. Increments `attempts`, schedules `next_attempt_at` with exponential
+ * back-off on failure, and marks the delivery `permanently_failed` once
+ * `max_attempts` is exhausted. Never throws.
+ */
+export async function retryFailedDeliveries(limit = 50): Promise<{ retried: number; delivered: number; failed: number; permanentlyFailed: number }> {
+  const summary = { retried: 0, delivered: 0, failed: 0, permanentlyFailed: 0 }
+  const db = createServiceClient()
+  const nowIso = new Date().toISOString()
+
+  const { data: due, error } = await db
+    .from('notification_deliveries')
+    .select('id, endpoint_id, cooperative_id, event, payload, attempts, max_attempts')
+    .eq('status', 'failed')
+    .lte('next_attempt_at', nowIso)
+    .order('next_attempt_at', { ascending: true })
+    .limit(limit)
+
+  if (error) {
+    console.error('Failed to load due webhook deliveries:', error)
+    return summary
+  }
+  if (!due?.length) return summary
+
+  for (const row of due) {
+    summary.retried++
+
+    const { data: endpoint } = await db
+      .from('webhook_endpoints')
+      .select('id, url, secret, active')
+      .eq('id', row.endpoint_id)
+      .maybeSingle()
+
+    const maxAttempts = row.max_attempts ?? DEFAULT_MAX_ATTEMPTS
+    const previousAttempts = row.attempts ?? 0
+    const attempts = previousAttempts + 1
+
+    let result: DeliveryResult
+    if (!endpoint || !endpoint.active) {
+      result = { ok: false, status: null, error: 'Endpoint missing or inactive' }
+    } else {
+      result = await deliverOnce(endpoint.url, endpoint.secret, row.payload as unknown as WebhookPayload)
+    }
+
+    if (result.ok) {
+      summary.delivered++
+      await db
+        .from('notification_deliveries')
+        .update({
+          status: 'delivered',
+          attempts,
+          response_status: result.status,
+          last_error: null,
+          next_attempt_at: null,
+          delivered_at: new Date().toISOString(),
+        })
+        .eq('id', row.id)
+      continue
+    }
+
+    const exhausted = attempts >= maxAttempts
+    if (exhausted) summary.permanentlyFailed++
+    else summary.failed++
+
+    await db
+      .from('notification_deliveries')
+      .update({
+        status: exhausted ? 'permanently_failed' : 'failed',
+        attempts,
+        response_status: result.status,
+        last_error: result.error ?? (result.status ? `HTTP ${result.status}` : null),
+        next_attempt_at: exhausted ? null : computeNextAttemptAt(attempts),
+      })
+      .eq('id', row.id)
+  }
+
+  return summary
 }

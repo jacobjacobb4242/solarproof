@@ -15,8 +15,25 @@ const BulkRetireSchema = z.object({
  * POST /api/certificates/retire/bulk
  *
  * Retire up to 100 certificates in a single request.
- * Returns per-certificate success/failure status.
- * Partial failures are reported — the operation is best-effort, not atomic.
+ *
+ * ATOMICITY GUARANTEE: this operation is all-or-nothing. All certificates are
+ * validated up front (existence, not already retired) and every database write
+ * is performed inside a single database transaction. If any single retirement
+ * fails, the entire transaction is rolled back and no certificate is left in a
+ * partially retired state.
+ *
+ * On-chain Soroban burn calls (`retireCertificate`) are issued only after the
+ * database transaction has committed successfully, so a failed/rolled-back
+ * batch never burns on-chain.
+ *
+ * Response body:
+ *   {
+ *     status: 'success' | 'failed',
+ *     results: [{ id, success, error?, retire_tx_hash? }],
+ *     summary: { total, succeeded, failed }
+ *   }
+ * `status` is 'success' only when every certificate in the batch was retired;
+ * otherwise it is 'failed' and no certificate was retired (full rollback).
  *
  * Body: { certificate_ids: string[], wallet_address: string }
  */
@@ -30,6 +47,19 @@ export async function POST(req: NextRequest) {
   const { certificate_ids, wallet_address } = parsed.data
   const db = createServiceClient()
 
+  const failAll = (
+    results: Array<{ id: string; success: boolean; error?: string; retire_tx_hash?: string }>,
+    status: number
+  ) =>
+    NextResponse.json(
+      {
+        status: 'failed',
+        results,
+        summary: { total: results.length, succeeded: 0, failed: results.length },
+      },
+      { status }
+    )
+
   const { data: certs, error: fetchErr } = await db
     .from('certificates')
     .select('*')
@@ -41,39 +71,63 @@ export async function POST(req: NextRequest) {
 
   const certMap = new Map((certs ?? []).map((c) => [c.id, c]))
 
-  const results = await Promise.all(
-    certificate_ids.map(async (id) => {
-      const cert = certMap.get(id)
-      if (!cert) return { id, success: false, error: 'Certificate not found' }
-      if (cert.retired) return { id, success: false, error: 'Already retired' }
+  // Validate the whole batch before writing anything.
+  const validationErrors: Array<{ id: string; success: boolean; error: string }> = []
+  for (const id of certificate_ids) {
+    const cert = certMap.get(id)
+    if (!cert) {
+      validationErrors.push({ id, success: false, error: 'Certificate not found' })
+    } else if (cert.retired) {
+      validationErrors.push({ id, success: false, error: 'Already retired' })
+    }
+  }
 
+  if (validationErrors.length > 0) {
+    const errorById = new Map(validationErrors.map((e) => [e.id, e.error]))
+    const results = certificate_ids.map((id) => ({
+      id,
+      success: false,
+      error: errorById.get(id) ?? 'Batch aborted: another certificate in the batch failed validation',
+    }))
+    return failAll(results, 400)
+  }
+
+  // Single database transaction: all-or-nothing.
+  const retiredAt = new Date().toISOString()
+  const { data: txResult, error: txErr } = await db.rpc('retire_certificates_bulk', {
+    p_certificate_ids: certificate_ids,
+    p_retired_by: wallet_address,
+    p_retired_at: retiredAt,
+  })
+
+  if (txErr || !txResult || txResult.success !== true) {
+    const reason =
+      txResult?.error ?? txErr?.message ?? 'Transaction failed; all retirements rolled back'
+    const results = certificate_ids.map((id) => ({ id, success: false, error: reason }))
+    return failAll(results, 500)
+  }
+
+  const updatedCerts: Array<Record<string, any>> = txResult.certificates ?? []
+
+  // DB transaction committed — now issue on-chain burns.
+  const results = await Promise.all(
+    updatedCerts.map(async (cert) => {
       try {
         const retireTxHash = await retireCertificate(wallet_address, cert.kwh)
 
-        const { data: updated, error: updateErr } = await db
-          .from('certificates')
-          .update({
-            retired: true,
-            retired_at: new Date().toISOString(),
-            retired_by: wallet_address,
-          })
-          .eq('id', id)
-          .select()
-          .single()
-
-        if (updateErr || !updated) {
-          return { id, success: false, error: 'Failed to update certificate' }
-        }
-
-        void fireWebhook(updated.cooperative_id, 'retire', {
-          certificate_id: updated.id,
-          retired_by: updated.retired_by,
+        void fireWebhook(cert.cooperative_id, 'retire', {
+          certificate_id: cert.id,
+          retired_by: wallet_address,
           retire_tx_hash: retireTxHash,
         })
 
-        return { id, success: true, retire_tx_hash: retireTxHash }
+        return { id: cert.id as string, success: true, retire_tx_hash: retireTxHash }
       } catch (err) {
-        return { id, success: false, error: err instanceof Error ? err.message : 'Retire failed' }
+        return {
+          id: cert.id as string,
+          success: false,
+          error: err instanceof Error ? err.message : 'On-chain retire failed',
+        }
       }
     })
   )
@@ -82,7 +136,11 @@ export async function POST(req: NextRequest) {
   const failed = results.length - succeeded
 
   return NextResponse.json(
-    { results, summary: { total: results.length, succeeded, failed } },
-    { status: failed === results.length ? 500 : 200 }
+    {
+      status: failed === 0 ? 'success' : 'failed',
+      results,
+      summary: { total: results.length, succeeded, failed },
+    },
+    { status: failed === 0 ? 200 : 500 }
   )
 }

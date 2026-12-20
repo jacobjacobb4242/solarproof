@@ -52,7 +52,8 @@ vi.mock('@/lib/logger', () => ({
   },
 }))
 import { createServiceClient } from '@/lib/supabase'
-import { POST } from '@/app/api/readings/route'
+import { requireAuth, isAuthError } from '@/lib/auth'
+import { POST, GET } from '@/app/api/readings/route'
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -296,5 +297,84 @@ describe('POST /api/readings', () => {
       expect(typeof body.error).toBe('string')
       expect(typeof body.code).toBe('string')
     }
+  })
+})
+
+// ── GET /api/readings (cooperative scoping) ───────────────────────────────────
+
+function makeGetRequest(query = '') {
+  return {
+    url: `http://localhost/api/readings${query}`,
+    headers: { get: () => null },
+  } as unknown as Parameters<typeof GET>[0]
+}
+
+/**
+ * Builds a chainable Supabase query mock that records every filter applied and
+ * resolves to `result` when awaited (or via `.order()` / `.limit()`).
+ */
+function mockGetDb(result: { data: unknown[] | null; error: unknown }) {
+  const calls: Array<{ method: string; args: unknown[] }> = []
+  const chain: Record<string, unknown> = {}
+  const record = (method: string) => (...args: unknown[]) => {
+    calls.push({ method, args })
+    return chain
+  }
+  for (const method of ['select', 'eq', 'order', 'limit', 'range', 'gte', 'lte']) {
+    chain[method] = record(method)
+  }
+  chain.then = (resolve: (value: unknown) => unknown) => resolve(result)
+
+  const from = vi.fn((_table: string) => chain)
+  vi.mocked(createServiceClient).mockReturnValue({
+    from,
+  } as unknown as ReturnType<typeof createServiceClient>)
+
+  return { calls, from }
+}
+
+describe('GET /api/readings', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    vi.mocked(isAuthError).mockReturnValue(false)
+  })
+
+  it('scopes the query to the authenticated operator cooperative', async () => {
+    vi.mocked(requireAuth).mockResolvedValue({
+      cooperativeId: 'coop-1',
+      operatorId: 'op-1',
+    } as never)
+    const { calls } = mockGetDb({ data: [], error: null })
+
+    const res = await GET(makeGetRequest())
+
+    expect(res.status).toBe(200)
+    expect(calls).toContainEqual({ method: 'eq', args: ['meters.cooperative_id', 'coop-1'] })
+  })
+
+  it('returns 200 with an empty array for another cooperative (no 403)', async () => {
+    vi.mocked(requireAuth).mockResolvedValue({
+      cooperativeId: 'coop-other',
+      operatorId: 'op-2',
+    } as never)
+    const { calls } = mockGetDb({ data: [], error: null })
+
+    const res = await GET(makeGetRequest())
+
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(Array.isArray(body.data)).toBe(true)
+    expect(body.data).toHaveLength(0)
+    expect(calls).toContainEqual({ method: 'eq', args: ['meters.cooperative_id', 'coop-other'] })
+  })
+
+  it('returns 401 when the request is unauthenticated', async () => {
+    const authError = { status: 401, error: 'Unauthorized', code: 'UNAUTHORIZED' }
+    vi.mocked(requireAuth).mockResolvedValue(authError as never)
+    vi.mocked(isAuthError).mockReturnValue(true)
+
+    const res = await GET(makeGetRequest())
+
+    expect(res.status).toBe(401)
   })
 })

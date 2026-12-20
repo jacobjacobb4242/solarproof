@@ -859,13 +859,16 @@ paths:
       deprecated: true
       description: |
         Supports filtering by status, date range, and text search.
-        No authentication required.
+        Requires an operator JWT. Results are scoped to the caller's
+        cooperative (`cooperative_id = auth.cooperativeId`), so operators only
+        see certificates owned by their own cooperative.
 
         Pagination: pass `cursor` (the `next_cursor` from the previous response)
         to fetch the next page. The `page` parameter is supported for backward
         compatibility but is deprecated — use `cursor` for new integrations.
         See [ADR-010](docs/adr/010-cursor-pagination.md) for the rationale.
-      security: []
+      security:
+        - bearerAuth: []
       parameters:
         - $ref: '#/components/parameters/limit'
         - name: cursor
@@ -923,6 +926,156 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/CertificateListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/v1/certificates:
+    get:
+      operationId: listCertificatesV1
+      tags: [certificates]
+      summary: List certificates (cursor-based pagination, v1)
+      description: |
+        Canonical v1 equivalent of `GET /api/certificates`.
+
+        Requires an operator JWT. Results are scoped to the caller's
+        cooperative (`cooperative_id = auth.cooperativeId`), so operators only
+        see certificates owned by their own cooperative.
+
+        Supports filtering by status, date range, and text search.
+        Pagination: pass `cursor` (the `next_cursor` from the previous response)
+        to fetch the next page.
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: '#/components/parameters/limit'
+        - name: cursor
+          in: query
+          description: |
+            Opaque cursor from `next_cursor` in a previous response.
+            Encodes the `issued_at` timestamp of the last-seen row.
+          schema:
+            type: string
+            format: date-time
+        - name: q
+          in: query
+          description: Prefix search on certificate ID or meter ID
+          schema:
+            type: string
+        - name: status
+          in: query
+          description: Filter by retirement status
+          schema:
+            type: string
+            enum: [active, retired]
+        - name: date_from
+          in: query
+          description: Inclusive lower bound on `issued_at` (ISO date)
+          schema:
+            type: string
+            format: date
+        - name: date_to
+          in: query
+          description: Inclusive upper bound on `issued_at` (ISO date)
+          schema:
+            type: string
+            format: date
+      responses:
+        '200':
+          description: Paginated list of certificates scoped to the caller's cooperative
+          headers:
+            API-Version:
+              $ref: '#/components/headers/ApiVersion'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CertificateListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/certificates/retire/bulk:
+    post:
+      operationId: retireCertificatesBulk
+      tags: [certificates]
+      summary: Retire multiple certificates atomically
+      description: |
+        Retires a batch of certificates as a single all-or-nothing operation.
+
+        **Atomicity guarantee:** all database writes for the batch are wrapped
+        in a single database transaction. If any single retirement in the batch
+        fails (for example, a certificate is already retired, expired, or not
+        owned by the caller's cooperative), the entire transaction is rolled
+        back and no certificate in the batch is left in a retired state.
+
+        On-chain Soroban burn calls are issued only after the database
+        transaction has committed successfully.
+
+        The response body reports the overall outcome via `status`:
+
+        - `success` — every certificate in the batch was retired.
+        - `failed` — the batch was rolled back; no certificate was retired.
+        - `partial` — reserved for best-effort mode; not returned in the
+          default atomic mode.
+
+        Requires an operator JWT. Certificates must belong to the caller's
+        cooperative.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BulkRetireRequest'
+            example:
+              certificate_ids:
+                - a1b2c3d4-e5f6-7890-abcd-ef1234567890
+                - b2c3d4e5-f6a7-8901-bcde-f12345678901
+              wallet_address: GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUV
+      responses:
+        '200':
+          description: All certificates in the batch were retired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkRetireResponse'
+              example:
+                status: success
+                retired_count: 2
+                failed_count: 0
+                results:
+                  - certificate_id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+                    status: retired
+                    retire_tx_hash: abc123def456
+                  - certificate_id: b2c3d4e5-f6a7-8901-bcde-f12345678901
+                    status: retired
+                    retire_tx_hash: def456abc123
+        '400':
+          $ref: '#/components/responses/ValidationError'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: |
+            The batch was rolled back because at least one certificate could not
+            be retired. No certificate in the batch was retired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BulkRetireResponse'
+              example:
+                status: failed
+                retired_count: 0
+                failed_count: 2
+                results:
+                  - certificate_id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+                    status: failed
+                    error: Certificate already retired
+                  - certificate_id: b2c3d4e5-f6a7-8901-bcde-f12345678901
+                    status: failed
+                    error: Certificate expired and cannot be retired
         '500':
           $ref: '#/components/responses/InternalError'
 
@@ -2008,6 +2161,64 @@ components:
           type: string
         retire_tx_hash:
           type: string
+
+    BulkRetireRequest:
+      type: object
+      required: [certificate_ids, wallet_address]
+      properties:
+        certificate_ids:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: string
+            format: uuid
+          description: Certificates to retire; all must belong to the caller's cooperative
+        wallet_address:
+          type: string
+          description: Stellar G-address of the certificate holder
+          example: GABCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUV
+
+    BulkRetireResponse:
+      type: object
+      description: |
+        Outcome of a bulk retirement request. In atomic mode the batch is either
+        fully retired (`status: success`) or fully rolled back (`status: failed`).
+      required: [status, retired_count, failed_count, results]
+      properties:
+        status:
+          type: string
+          enum: [success, failed, partial]
+          description: |
+            - `success`: every certificate in the batch was retired.
+            - `failed`: the batch was rolled back; no certificate was retired.
+            - `partial`: some certificates were retired (best-effort mode only;
+              not returned in the default atomic mode).
+        retired_count:
+          type: integer
+        failed_count:
+          type: integer
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/BulkRetireItemResult'
+
+    BulkRetireItemResult:
+      type: object
+      required: [certificate_id, status]
+      properties:
+        certificate_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [retired, failed]
+        retire_tx_hash:
+          type: ['string', 'null']
+          description: On-chain burn transaction hash (present when status is `retired`)
+        error:
+          type: ['string', 'null']
+          description: Reason the certificate could not be retired (present when status is `failed`)
 
     ChainOfCustody:
       type: object

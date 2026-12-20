@@ -72,12 +72,15 @@ export async function GET(req: NextRequest) {
 
   const { page, page_size, cursor } = parsedQuery.data
   const db = createServiceClient()
+  const cooperativeId = auth.cooperativeId
 
   // Total count (for UI pagination). `head: true` avoids transferring rows and
   // relies on the planner's count strategy, keeping this cheap for large tables.
+  // Scoped to the authenticated operator's cooperative via the meters join.
   const { count } = await db
     .from('readings')
-    .select('id', { count: 'exact', head: true })
+    .select('id, meters!inner(cooperative_id)', { count: 'exact', head: true })
+    .eq('meters.cooperative_id', cooperativeId)
 
   const total = count ?? 0
 
@@ -86,7 +89,8 @@ export async function GET(req: NextRequest) {
     const limit = parsedQuery.data.limit ?? page_size
     const { data, error } = await db
       .from('readings')
-      .select('id, meter_id, kwh, timestamp, reading_hash, anchored, minted, anchor_tx_hash, mint_tx_hash')
+      .select('id, meter_id, kwh, timestamp, reading_hash, anchored, minted, anchor_tx_hash, mint_tx_hash, meters!inner(cooperative_id)')
+      .eq('meters.cooperative_id', cooperativeId)
       .order('timestamp', { ascending: false })
       .lt('timestamp', cursor)
       .limit(limit + 1)
@@ -118,7 +122,8 @@ export async function GET(req: NextRequest) {
 
   const { data, error } = await db
     .from('readings')
-    .select('id, meter_id, kwh, timestamp, reading_hash, anchored, minted, anchor_tx_hash, mint_tx_hash')
+    .select('id, meter_id, kwh, timestamp, reading_hash, anchored, minted, anchor_tx_hash, mint_tx_hash, meters!inner(cooperative_id)')
+    .eq('meters.cooperative_id', cooperativeId)
     .order('timestamp', { ascending: false })
     .range(from, to)
 

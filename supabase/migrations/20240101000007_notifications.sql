@@ -45,9 +45,10 @@ create table if not exists public.notification_deliveries (
   notification_id uuid not null references public.notifications (id) on delete cascade,
   channel text not null check (channel in ('in_app', 'email', 'webhook')),
   status text not null default 'pending' check (
-    status in ('pending', 'sent', 'failed', 'exhausted')
+    status in ('pending', 'sent', 'failed', 'permanently_failed', 'exhausted')
   ),
   attempts integer not null default 0,
+  max_attempts integer not null default 5 check (max_attempts > 0),
   last_error text,
   next_attempt_at timestamptz,
   created_at timestamptz not null default now(),
@@ -81,6 +82,9 @@ create index if not exists notification_deliveries_created_at_idx
 create index if not exists notification_deliveries_pending_idx
   on public.notification_deliveries (next_attempt_at)
   where status = 'pending';
+
+create index if not exists notification_deliveries_status_next_attempt_idx
+  on public.notification_deliveries (status, next_attempt_at);
 
 -- ---------------------------------------------------------------------------
 -- updated_at triggers
